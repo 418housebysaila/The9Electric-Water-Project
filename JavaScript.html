@@ -1,0 +1,1535 @@
+<script>
+  // ============ GLOBAL STATE ============
+  var appData = {
+    currentTab: 'dashboard',
+    members: [],
+    settings: { ratePerUnit: 5, notifyDay: 25 },
+    currentBillingMonth: '', // 📅 เดือนปัจจุบันจากระบบ
+    recordedDrafts: {}, // { memberId: { after: 0, water: bool, elec: bool, common: bool } }
+    paymentMethods: [],
+    history: [],
+    yearly: { water: 0, electric: 0, topUsers: [] },
+    usageAvgs: {}, // 📊 เก็บค่าเฉลี่ยการใช้งาน 3 เดือนล่าสุด
+    isCalculating: false, // 🔒 2.1 กันกดปุ่มซ้ำ
+    isAdmin: false // 🛡️ Security: เก็บสถานะ Admin ในตัวแปรชั่วคราว (ไม่ลง localStorage)
+  };
+
+  var trendChart = null;
+  var currentProfileChart = null;
+  var currentProfileId = null;
+
+  // 🛡️ C-2: HTML Escape helper ป้องกัน XSS ผ่าน innerHTML
+  function escHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // แปลงเดือนไทยเต็มเป็นตัวย่อ
+  function shortenThaiMonth(longMonthStr) {
+    if (!longMonthStr) return '';
+    const longMonth = longMonthStr.split(' ')[0]; // เอาแค่ชื่อเดือน
+    const mapping = {
+      "มกราคม": "ม.ค.", "กุมภาพันธ์": "ก.พ.", "มีนาคม": "มี.ค.", "เมษายน": "เม.ย.",
+      "พฤษภาคม": "พ.ค.", "มิถุนายน": "มิ.ย.", "กรกฎาคม": "ก.ค.", "สิงหาคม": "ส.ค.",
+      "กันยายน": "ก.ย.", "ตุลาคม": "ต.ค.", "พฤศจิกายน": "พ.ย.", "ธันวาคม": "ธ.ค."
+    };
+    return mapping[longMonth] || longMonth;
+  }
+
+  // ============ AUTH & INIT ============
+  document.addEventListener('DOMContentLoaded', boot);
+
+  function boot() {
+    // 📊 1. Configure Global Chart Defaults
+    if (typeof Chart !== 'undefined') {
+      Chart.defaults.font.family = '"Google Sans", "Noto Sans Thai Looped", sans-serif';
+      Chart.defaults.font.size = 11;
+      Chart.defaults.color = '#64748b'; // slate-500
+    }
+
+    var session = localStorage.getItem('ewms_auth');
+    var token = localStorage.getItem('ewms_token');
+
+    // Explicitly ensure login-viewport is reset on every boot call
+    const loginView = document.getElementById('login-viewport');
+    const appWrap = document.getElementById('app-wrapper');
+
+    if (session && token) {
+      loginView.style.opacity = '0';
+      setTimeout(() => {
+        loginView.classList.add('hidden');
+        appWrap.classList.remove('hidden');
+        init();
+      }, 300);
+    } else {
+      // 🔒 Cold Load / Logout State
+      loginView.classList.remove('hidden');
+      loginView.style.opacity = '1'; // Ensure visible
+      appWrap.classList.add('hidden');
+
+      // Reset button if stuck from previous attempt
+      const btn = document.getElementById('btnLogin');
+      if (btn) {
+        btn.innerHTML = '<span class="material-symbols-rounded text-sm">lock_open</span> เข้าสู่ระบบ';
+        btn.disabled = false;
+      }
+    }
+  }
+
+  function handleLogin() {
+    var user = document.getElementById('login-username').value;
+    var pin = document.getElementById('login-pin').value;
+
+    if (!user || !pin) {
+      showToast('⚠️ กรุณากรอกชื่อผู้ใช้งานและรหัสผ่าน', 'danger');
+      return;
+    }
+
+    if (pin.length < 6 || pin.length > 10) {
+      showToast('⚠️ PIN ต้องมีระหว่าง 6-10 หลัก', 'danger');
+      return;
+    }
+
+    var btn = document.getElementById('btnLogin');
+    btn.innerHTML = '<span class="material-symbols-rounded animate-spin text-sm">refresh</span> กำลังตรวจสอบ...';
+    btn.disabled = true;
+
+    google.script.run
+      .withSuccessHandler(function (res) {
+        console.log('Login result:', res);
+        if (res.success) {
+          localStorage.setItem('ewms_auth', user);
+          localStorage.setItem('ewms_token', res.token);
+          // 🛡️ [Security Fix] เลิกเก็บ isAdmin ใน localStorage เพื่อกันการเจาะผ่าน Console
+          appData.isAdmin = res.isAdmin;
+
+          boot(); // Auto hide login and init app
+        } else {
+          showToast('❌ ' + (res.error || 'ชื่อหรือรหัสผ่านไม่ถูกต้อง'), 'danger');
+          btn.innerHTML = '<span class="material-symbols-rounded text-sm">lock_open</span> เข้าสู่ระบบ';
+          btn.disabled = false;
+        }
+      })
+      .withFailureHandler(function (err) {
+        showToast('⚠️ ระบบขัดข้อง: ' + err.message, 'danger');
+        btn.innerHTML = '<span class="material-symbols-rounded text-sm">lock_open</span> เข้าสู่ระบบ';
+        btn.disabled = false;
+      })
+      .verifyLogin(user, pin);
+  }
+
+  async function logout(force) {
+    const isConfirmed = force || await confirmModal('คุณต้องการออกจากระบบใช่หรือไม่?', 'ออกจากระบบ', 'danger', 'ออกจากระบบ');
+    if (isConfirmed) {
+      // 0. แจ้ง Server ให้ทำลาย Token (ถ้าไม่ใช่เคส Force)
+      if (!force) {
+        google.script.run.clearSession(localStorage.getItem('ewms_token'));
+      }
+
+      // 1. ลบข้อมูล Session
+      localStorage.removeItem('ewms_auth');
+      localStorage.removeItem('ewms_token');
+      localStorage.removeItem('ewms_is_admin'); // ล้างค่าเก่าที่อาจค้างอยู่
+
+      // 2. เคลียร์ข้อมูลในระบบชั่วคราว
+      appData.members = [];
+      appData.recordedDrafts = {};
+      appData.history = [];
+      appData.isAdmin = false; // 🛡️ รีเซ็ตสิทธิ์ Admin
+
+      // 3. รีเซ็ตหน้าและฟอร์มกลับไปยังหน้าล็อกอิน
+      document.getElementById('login-username').value = '';
+      document.getElementById('login-pin').value = '';
+
+      var loginView = document.getElementById('login-viewport');
+      loginView.classList.remove('hidden');
+      loginView.style.opacity = '1';
+      document.getElementById('app-wrapper').classList.add('hidden');
+
+      // 4. สลับกลับไปหมวด Dashboard เตรียมไว้สำหรับล็อกอินรอบใหม่
+      switchTab('dashboard');
+    }
+  }
+
+  function init() {
+    showLoading('กำลังโหลดข้อมูลพื้นฐาน...');
+
+    // 1. Load Settings
+    google.script.run
+      .withSuccessHandler(function (settings) {
+        if (settings.error) {
+          console.error('Session Error:', settings.error);
+          showToast('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', 'danger');
+          logout(true); // 🔒 Forced logout (no confirmation)
+          return;
+        }
+        appData.settings = settings;
+        appData.currentBillingMonth = settings.billingMonth || ''; // เก็บค่าเดือนจาก Server
+        appData.isAdmin = settings.isAdmin; // 🛡️ รับค่า isAdmin ที่ยืนยันจาก Server
+
+        document.getElementById('settingRate').value = settings.ratePerUnit;
+        document.getElementById('settingNotifyDay').value = settings.notifyDay;
+        document.getElementById('waterBillTotal').value = '';
+        document.getElementById('electricBillTotal').value = '';
+
+        // [New] Check role for Staff Management (🛡️ เปลี่ยนจากการเช็ค localStorage เป็น appData)
+        if (appData.isAdmin) {
+          document.getElementById('admin-staff-section').classList.remove('hidden');
+          loadStaffList();
+        } else {
+          document.getElementById('admin-staff-section').classList.add('hidden');
+        }
+
+        checkNotification(settings.notifyDay);
+
+        // 🟢 โหลดข้อมูลสมาชิกและ Draft ต่อเมื่อได้ Billing Month แล้ว
+        loadMembers();
+        loadDraftFromLocal();
+
+        loadDashboard();
+      })
+      .getSettings(localStorage.getItem('ewms_token'));
+
+    // 🟠 [New] โหลดสถิติการใช้งานสำหรับ Sanity Check
+    google.script.run
+      .withSuccessHandler(function (avgs) {
+        appData.usageAvgs = avgs || {};
+      })
+      .getMemberUsageAvgs(localStorage.getItem('ewms_token'));
+
+    // 5. Build-in Unload Protection (ป้องกันรีเฟรชหน้าจอระหว่างสรุปบิล)
+    window.addEventListener('beforeunload', async function (e) {
+      // แจ้งเตือนถ้าหน้าต่างใบแจ้งหนี้ยังเปิดอยู่
+      if (!document.getElementById('invoiceModal').classList.contains('hidden')) {
+        // เบราว์เซอร์ส่วนใหญ่จำกัดการปรับแต่งข้อความใน beforeunload
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    // 2. Load Payment Methods
+    google.script.run
+      .withSuccessHandler(function (methods) {
+        appData.paymentMethods = methods;
+        var sel = document.getElementById('paymentMethod');
+        if (sel) {
+          sel.innerHTML = '<option value="">-- เลือกบัญชีรับเงิน --</option>' +
+            methods.map(m => `<option value="${m.methodId}">${escHtml(m.methodName)} - ${escHtml(m.accountName)} (${escHtml(m.accountNumber)})</option>`).join('');
+        }
+      })
+      .getPaymentMethods(localStorage.getItem('ewms_token'));
+
+  }
+
+  function loadMembers() {
+    google.script.run
+      .withSuccessHandler(function (members) {
+        appData.members = members;
+        renderMemberList();
+        renderSettingsMemberList();
+        updateProgressCount();
+      })
+      .getMembers(localStorage.getItem('ewms_token'));
+  }
+
+  function loadDashboard() {
+    google.script.run
+      .withSuccessHandler(function (stats) {
+        hideLoading();
+
+        // แสดง error จริงใน console เพื่อ debug
+        console.log('Dashboard stats received:', stats);
+
+        if (stats.error) {
+          showToast('โหลดข้อมูลไม่สำเร็จ: ' + stats.error, 'danger');
+          return;
+        }
+
+        appData.history = stats.history || [];
+        appData.yearly = stats.yearly || { water: 0, electric: 0, topUsers: [] };
+
+        if (appData.history.length === 0) {
+          // มีข้อมูลในชีทแต่ยังไม่มีในปีนี้ — แสดงกราฟเปล่า ไม่ error
+          showToast('ยังไม่มีข้อมูลเดือนนี้', 'success');
+        }
+
+        renderTrendChart(appData.history);
+        renderCommonChart(appData.history);
+        renderYearlyStats(appData.yearly);
+        populateReportMonths(appData.history);
+      })
+      .withFailureHandler(function (e) {
+        hideLoading();
+        console.error('getDashboardStats failed:', e);
+        showToast('เชื่อมต่อ Server ไม่สำเร็จ', 'danger');
+      })
+      .getDashboardStats(localStorage.getItem('ewms_token'));
+  }
+
+  // ============ NAVIGATION ============
+  function switchTab(tabId) {
+    // Update Nav UI
+    document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+    document.getElementById('nav-' + tabId).classList.add('active');
+
+    // Update Views (SPA)
+    document.querySelectorAll('.tab-view').forEach(el => {
+      el.classList.add('hidden');
+      el.classList.remove('active');
+    });
+
+    var nextTab = document.getElementById('tab-' + tabId);
+    nextTab.classList.remove('hidden');
+    setTimeout(() => nextTab.classList.add('active'), 50);
+
+    appData.currentTab = tabId;
+  }
+
+
+  // ============ DASHBOARD ============
+  function renderTrendChart(history) {
+    var ctx = document.getElementById('trendChart').getContext('2d');
+    if (!ctx) return;
+
+    if (window.trendChartInstance) window.trendChartInstance.destroy();
+
+    window.trendChartInstance = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: history.map(h => shortenThaiMonth(h.month)),
+        datasets: [
+          {
+            label: 'บิลประปา (หลวง)',
+            data: history.map(h => h.water),
+            backgroundColor: '#0081cf',
+            borderRadius: 6
+          },
+          {
+            label: 'บิลไฟฟ้า (หลวง)',
+            data: history.map(h => h.electric),
+            backgroundColor: '#ff9671',
+            borderRadius: 6
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: {
+            display: true,
+            position: 'top',
+            labels: { boxWidth: 10, font: { size: 10, weight: 'bold' } }
+          },
+          tooltip: {
+            callbacks: {
+              label: function (context) {
+                return context.dataset.label + ': ฿' + fmtNum(context.raw);
+              }
+            }
+          }
+        },
+        scales: {
+          y: {
+            beginAtZero: true,
+            grid: { color: '#f1f5f9' },
+            ticks: { font: { size: 10 } }
+          },
+          x: {
+            grid: { display: false },
+            ticks: { font: { size: 10, weight: 'bold' } }
+          }
+        }
+      }
+    });
+  }
+
+  function renderCommonChart(history) {
+    var ctx = document.getElementById('commonChart').getContext('2d');
+    if (!ctx) return;
+
+    if (window.commonChartInstance) window.commonChartInstance.destroy();
+
+    window.commonChartInstance = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: history.map(h => shortenThaiMonth(h.month)),
+        datasets: [
+          {
+            label: 'ค่าไฟส่วนกลางรวม',
+            data: history.map(h => h.commonTotal),
+            backgroundColor: '#f59e0b',
+            borderRadius: 8
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          y: { beginAtZero: true, grid: { color: '#f1f5f9' } },
+          x: { grid: { display: false } }
+        }
+      }
+    });
+  }
+
+  function renderYearlyStats(yearly) {
+    var topContainer = document.getElementById('dash-top-users');
+    if (!yearly.topUsers || yearly.topUsers.length === 0) {
+      topContainer.innerHTML = '<div class="text-center py-4 text-slate-400 text-sm italic">ไม่มีข้อมูลการใช้งานรายปี</div>';
+      return;
+    }
+
+    // Backend already sorts desc, but for safety:
+    var users = yearly.topUsers.sort((a, b) => b.total - a.total);
+
+    topContainer.innerHTML = users.map((u, i) => `
+    <div onclick="openMemberProfile('${u.memberId}')" class="flex items-center gap-3 p-3 bg-slate-50 rounded-xl cursor-pointer active:scale-95 transition-all">
+      <div class="w-8 h-8 rounded-full bg-primary/10 text-primary flex items-center justify-center font-bold text-xs">${i + 1}</div>
+      <div class="flex-1">
+        <div class="text-sm font-bold text-slate-700">${escHtml(u.name)}</div>
+        <div class="text-[10px] text-slate-400">สะสมปีนี้ (คลิกดูประวัติ)</div>
+      </div>
+      <div class="text-sm font-bold text-primary">฿${fmtNum(u.total)}</div>
+    </div>
+  `).join('');
+  }
+
+  function checkNotification(notifyDay) {
+    var today = new Date().getDate();
+    if (today >= notifyDay && today <= (notifyDay + 5)) {
+      document.getElementById('notif-banner').classList.remove('hidden');
+      document.getElementById('notif-dot').classList.remove('hidden');
+    }
+  }
+
+  // ============ METER RECORDING (STEP-BY-STEP) ============
+  function renderMemberList() {
+    var container = document.getElementById('membersContainer');
+    container.innerHTML = '';
+
+    appData.members.forEach(m => {
+      var draft = appData.recordedDrafts[m.memberId];
+      var isDone = !!draft;
+
+      var card = document.createElement('div');
+      card.className = `bg-white p-4 rounded-xl border ${isDone ? 'border-success/20 bg-success/5' : 'border-slate-100'} shadow-sm flex items-center gap-4 transition-all active:scale-[0.98]`;
+      card.onclick = () => openRecordingModal(m.memberId);
+
+      card.innerHTML = `
+      <div class="w-10 h-10 rounded-xl flex items-center justify-center ${isDone ? 'bg-success text-white' : 'bg-slate-100 text-slate-400'}">
+        <span class="material-symbols-rounded">${isDone ? 'done_all' : 'edit'}</span>
+      </div>
+      <div class="flex-1">
+        <div class="text-sm font-bold ${isDone ? 'text-success' : 'text-slate-700'}">${escHtml(m.name)}</div>
+        <div class="text-[10px] text-slate-400">ID: ${escHtml(m.memberId)} | มิเตอร์: ${escHtml(m.meterNo) || '-'}</div>
+      </div>
+      <div>
+        <div class="text-[10px] font-bold text-right ${isDone ? 'text-success' : 'text-slate-300'} uppercase">${isDone ? 'บันทึกแล้ว' : 'ยังไม่ได้จด'}</div>
+        <div class="text-xs font-mono font-bold text-slate-600 text-right">${isDone ? draft.after : '-'}</div>
+      </div>
+    `;
+      container.appendChild(card);
+    });
+  }
+
+  var currentRecordingMember = null;
+
+  function openRecordingModal(memberId) {
+    var m = appData.members.find(x => x.memberId === memberId);
+    if (!m) return;
+
+    currentRecordingMember = m;
+    document.getElementById('m-name').textContent = m.name;
+    document.getElementById('m-id-meter').textContent = `${m.memberId} | มิเตอร์: ${m.meterNo || '-'}`;
+    document.getElementById('m-val-before').textContent = m.lastMeterReading;
+
+    // Draft values
+    var draft = appData.recordedDrafts[memberId];
+    document.getElementById('m-val-after').value = (draft && draft.after > 0) ? draft.after : '';
+
+    // Status Toggle Initialization
+    var statusToggle = document.getElementById('m-status-toggle');
+    // Logic: Active if any bill is active in draft, or default to true for new
+    var isStatusActive = draft ? (draft.water || draft.elec || draft.common) : true;
+    statusToggle.checked = isStatusActive;
+    toggleMasterStatus(isStatusActive);
+
+    // Toggles
+    renderModalToggles(m, draft);
+    resetOcrApp();
+
+    document.getElementById('recordingModal').classList.remove('hidden');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function toggleMasterStatus(isOn) {
+    var depUi = document.getElementById('m-status-dependent-ui');
+    if (isOn) {
+      depUi.classList.remove('opacity-20', 'pointer-events-none');
+      depUi.style.display = 'block';
+    } else {
+      depUi.classList.add('opacity-20', 'pointer-events-none');
+      // We still show the exempt message or input if needed? 
+      // User said: "ถ้าปิด สมาชิกท่านนี้จะไม่ถูกนำไปคิด" -> Hide everything
+      depUi.style.display = 'none';
+    }
+  }
+
+  function renderModalToggles(m, draft) {
+    var container = document.getElementById('m-toggles');
+    container.innerHTML = '';
+
+    var isExempt = m.isExemptElectric || (m.memberId === 'EW9001');
+
+    var types = [
+      { key: 'water', label: 'ค่าน้ำ', active: draft ? draft.water : m.waterActive },
+      { key: 'elec', label: 'ค่าไฟ', active: draft ? draft.elec : (m.electricActive && !isExempt), hide: isExempt },
+      { key: 'common', label: 'ค่าไฟส่วนกลาง', active: draft ? draft.common : (m.commonElectricActive && !isExempt), hide: isExempt }
+    ];
+
+    types.forEach(t => {
+      if (t.hide) return;
+
+      var isWater = (t.key === 'water');
+      var colorClass = isWater ? 'switch-water' : 'switch-elec';
+
+      var item = document.createElement('div');
+      item.className = 'flex items-center gap-2';
+      item.innerHTML = `
+        <label class="switch ${colorClass} scale-[0.85] origin-left">
+            <input type="checkbox" id="m-toggle-${t.key}" ${t.active ? 'checked' : ''}>
+            <span class="slider"></span>
+        </label>
+        <div class="text-[11px] font-bold text-slate-700 -ml-1">${t.label}</div>
+    `;
+      container.appendChild(item);
+    });
+
+    // Handle Exempt Electric UI details
+    var inputSection = document.getElementById('m-input-section');
+    var exemptMsg = document.getElementById('m-exempt-msg');
+    if (isExempt) {
+      inputSection.classList.add('hidden');
+      exemptMsg.classList.remove('hidden');
+    } else {
+      inputSection.classList.remove('hidden');
+      exemptMsg.classList.add('hidden');
+    }
+  }
+
+  function closeRecordingModal() {
+    document.getElementById('recordingModal').classList.add('hidden');
+    document.body.style.overflow = '';
+  }
+
+  function saveDraftReading() {
+    var m = currentRecordingMember;
+    var isStatusOn = document.getElementById('m-status-toggle').checked;
+    var isExempt = m.isExemptElectric || (m.memberId === 'EW9001');
+
+    if (isStatusOn) {
+      var valAfter = document.getElementById('m-val-after').value;
+      if (!isExempt && !valAfter) {
+        showToast('กรุณากรอกเลขมิเตอร์ครั้งนี้', 'danger');
+        return;
+      }
+
+      var toggles = {
+        water: !!document.getElementById('m-toggle-water')?.checked,
+        elec: !!document.getElementById('m-toggle-elec')?.checked,
+        common: !!document.getElementById('m-toggle-common')?.checked
+      };
+
+      appData.recordedDrafts[m.memberId] = {
+        after: isExempt ? 0 : parseFloat(valAfter),
+        toggleMaster: true,
+        water: !!toggles.water,
+        elec: !!toggles.elec,
+        common: !!toggles.common
+      };
+    } else {
+      // Away status: all off, usage = 0
+      appData.recordedDrafts[m.memberId] = {
+        after: m.lastMeterReading, // Same as before
+        toggleMaster: false,
+        water: false,
+        elec: false,
+        common: false
+      };
+    }
+
+    showToast('✅ บันทึกชั่วคราวแล้ว');
+    saveDraftToLocal(); // 💾 สำรองลง localStorage
+    renderMemberList();
+    updateProgressCount();
+    closeRecordingModal();
+  }
+
+  function updateProgressCount() {
+    var done = Object.keys(appData.recordedDrafts).length;
+    var total = appData.members.length;
+    document.getElementById('recorded-count').textContent = `${done}/${total} จดแล้ว`;
+  }
+
+  // ============ CALCULATE & SAVE ============
+  async function handleCalculate() {
+    // 🔒 ป้องกัน Double Submit กด 2 ครั้ง (2.1)
+    if (appData.isCalculating) return;
+
+    var waterBill = document.getElementById('waterBillTotal').value;
+    var elecBill = document.getElementById('electricBillTotal').value;
+    var pmId = document.getElementById('paymentMethod').value;
+
+    if (!waterBill || !elecBill) { showToast('กรุณากรอกยอดบิลรวมจากหลวง', 'danger'); return; }
+    if (!pmId) { showToast('กรุณาเลือกบัญชีชำระเงิน', 'danger'); return; }
+
+    var recordedCount = Object.keys(appData.recordedDrafts).length;
+    if (recordedCount < appData.members.length) {
+      const ok = await confirmModal(`ยังจดไม่ครบ (จดแล้ว ${recordedCount}/${appData.members.length}) ต้องการคำนวณเลยหรือไม่?`, 'ข้อมูลไม่ครบ', 'warning');
+      if (!ok) return;
+    }
+
+    var membersParams = appData.members.map(m => {
+      var draft = appData.recordedDrafts[m.memberId] || { after: m.lastMeterReading, toggleMaster: false, water: false, elec: false, common: false };
+      return {
+        memberId: m.memberId,
+        name: m.name,
+        meterNo: m.meterNo,
+        meterBefore: m.lastMeterReading,
+        meterAfter: draft.after,
+        toggleMaster: draft.toggleMaster,
+        waterActive: draft.water,
+        electricActive: draft.elec,
+        commonElectricActive: draft.common,
+        isExemptElectric: m.isExemptElectric
+      };
+    });
+
+    // === [NEW] SANITY CHECK: ตรวจสอบการใช้งานผิดปกติ ===
+    var warnings = [];
+    membersParams.forEach(m => {
+      // ตรวจเฉพาะคนที่มีการคิดค่าไฟห้อง (electricActive) และมีค่าเฉลี่ยเดิมอยู่
+      if (m.electricActive && appData.usageAvgs[m.memberId] !== undefined) {
+        var currentUnits = m.meterAfter - m.meterBefore;
+        var avg = appData.usageAvgs[m.memberId];
+        
+        // ถ้าใช้ > 2 เท่าของค่าเฉลี่ย (และต้องเกิน 5 หน่วย เพื่อกันเคสน้อยมากแล้วโดนเตือน)
+        if (currentUnits > 5 && currentUnits > (avg * 2)) {
+          warnings.push(`• ${m.name}: ${currentUnits} หน่วย (เฉลี่ยเดิม ${avg})`);
+        }
+      }
+    });
+
+    if (warnings.length > 0) {
+      var msg = '⚠️ ตรวจพบการใช้งานสูงผิดปกติ (> 2 เท่าของค่าเฉลี่ย):\n\n' + warnings.join('\n') + '\n\nคุณต้องการยืนยันข้อมูลและออกบิลต่อหรือไม่?';
+      const proceed = await confirmModal(msg, 'ตรวจสอบความผิดปกติ', 'warning', 'ดำเนินการต่อ (ยืนยัน)', 'กลับไปแก้ไข');
+      if (!proceed) return;
+    }
+
+    // 🔒 ล็อคปุ่มกันกดซ้ำ
+    appData.isCalculating = true;
+    var btn = document.getElementById('btnCalculate');
+    if (btn) {
+      btn.disabled = true;
+      btn.style.opacity = '0.5';
+    }
+
+    showLoading('กำลังสรุปยอดเดือนนี้...');
+    google.script.run
+      .withSuccessHandler(function (summary) {
+        appData.isCalculating = false;
+        if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+        onCalcSuccess(summary);
+      })
+      .withFailureHandler(async function (e) {
+        appData.isCalculating = false;
+        if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+        hideLoading();
+        await alertModal(e.message, 'เกิดข้อผิดพลาด', 'danger');
+      })
+      .calculateAndSave({
+        waterBillTotal: parseFloat(waterBill),
+        electricBillTotal: parseFloat(elecBill),
+        paymentMethodId: pmId,
+        members: membersParams,
+        token: localStorage.getItem('ewms_token')
+      });
+  }
+
+  function onCalcSuccess(summary) {
+    hideLoading();
+    showToast('✅ บันทึกข้อมูลเรียบร้อย');
+
+    // Reset Global inputs
+    document.getElementById('waterBillTotal').value = '';
+    document.getElementById('electricBillTotal').value = '';
+    document.getElementById('paymentMethod').value = '';
+
+    // Show modal FIRST to ensure visibility
+    document.getElementById('invoiceModal').classList.remove('hidden');
+
+    try {
+      renderInvoices(summary);
+    } catch (err) {
+      console.error('Render Error:', err);
+      showToast('การแสดงผลใบแจ้งหนี้บางส่วนมีปัญหา', 'danger');
+    }
+  }
+
+  // ============ INVOICES ============
+  function renderInvoices(summary) {
+    var container = document.getElementById('invoicesContainer');
+    container.innerHTML = '';
+
+    summary.members.forEach((m, index) => {
+      // ✅ [ADD] เพิ่มเส้นคั่นระหว่างใบแจ้งหนี้เพื่อให้อ่านง่ายขึ้น (ยกเว้นใบสุดท้าย)
+      if (index > 0) {
+        var separator = document.createElement('div');
+        separator.className = 'inv-separator no-print';
+        container.appendChild(separator);
+      }
+
+      var card = document.createElement('div');
+      card.className = 'inv-container';
+      card.id = 'invoice-' + m.memberId;
+
+      var pm = summary.paymentMethod;
+      var ppId = pm ? (pm.promptpayId || pm.accountNumber || '').replace(/[^0-9]/g, '') : '';
+
+      // QR Code logic - Dynamic amount (Local Generation)
+      var qrPlaceholder = (pm && ppId) ? `
+      <div class="qr-container">
+          <img id="qr-${m.memberId}" class="w-full h-full object-contain qr-img" src="">
+      </div>
+    ` : '';
+
+      var pmHtml = pm ? `
+      <div class="payment-box mt-6">
+        <div class="text-[11px] font-bold text-slate-400 uppercase mb-4 text-center">ชำระค่าน้ำ - ค่าไฟ ได้ที่</div>
+        <div class="flex items-center gap-5">
+            ${qrPlaceholder}
+            <div class="flex-1 space-y-0.5">
+                <div class="text-[11px] font-bold text-slate-800">${escHtml(pm.methodName)}</div>
+                <div class="text-xs font-bold text-slate-600">${escHtml(pm.accountName)}</div>
+                <div class="text-xl font-bold text-primary tracking-tight mt-1">${escHtml(pm.accountNumber)}</div>
+            </div>
+        </div>
+      </div>
+    ` : '';
+
+      card.innerHTML = `
+        <div class="invoice-header">
+            <div class="badge-gradient">${escHtml(m.memberId)} | ${escHtml(m.name)}</div>
+            <div class="text-[11px] text-slate-400 font-bold">มิเตอร์: ${escHtml(m.meterNo) || '-'}</div>
+            <div class="invoice-title-blue">ใบแจ้งหนี้ / Invoice</div>
+            <div class="text-[10px] text-slate-500 font-medium mt-1">ระบบบริหารจัดการค่าน้ำ - ค่าไฟ คณะ 9</div>
+            <div class="text-[10px] text-slate-400">วัดมหาธาตุฯ เขตพระนคร กรุงเทพมหานคร</div>
+            <div class="text-sm font-bold text-slate-800 mt-2">เดือน ${summary.billingMonth}</div>
+        </div>
+        
+        <div class="invoice-divider"></div>
+
+        <div class="space-y-1.5 px-1">
+            <div class="row-item"><span class="row-label">ค่าน้ำจากการประปา</span><span class="row-value">฿${fmtNum(summary.waterBillTotal)}</span></div>
+            <div class="row-item"><span class="row-label">ค่าไฟจากการไฟฟ้า</span><span class="row-value">฿${fmtNum(summary.electricBillTotal)}</span></div>
+        </div>
+
+        <div class="invoice-divider"></div>
+
+        <div class="space-y-3 px-1">
+            <div class="text-[10px] font-bold text-slate-400 uppercase mb-1">รายละเอียด</div>
+            
+            <!-- ค่าน้ำ -->
+            <div>
+                <div class="row-item"><span class="row-label">ค่าน้ำประปา</span><span class="row-value">฿${fmtNum(m.waterAmount)}</span></div>
+                ${m.waterAmount > 0 ? `<div class="text-[9px] text-slate-400 leading-none mt-0.5 italic">(หาร ${summary.waterActiveCount} คน)</div>` : ''}
+            </div>
+
+            <!-- ค่าไฟห้อง -->
+            <div>
+                <div class="row-item"><span class="row-label">ค่าไฟฟ้า</span><span class="row-value">฿${fmtNum(m.roomElectric)}</span></div>
+                ${m.roomElectric > 0 ? `<div class="text-[9px] text-slate-400 leading-none mt-0.5 italic">(${m.meterAfter} - ${m.meterBefore} = ${m.unitsUsed} หน่วย x ${summary.ratePerUnit})</div>` : ''}
+            </div>
+
+            <!-- ค่าไฟส่วนกลาง -->
+            <div>
+                <div class="row-item"><span class="row-label">ค่าไฟส่วนกลาง</span><span class="row-value">฿${fmtNum(m.commonElectric)}</span></div>
+                ${m.commonElectric > 0 ? `<div class="text-[9px] text-slate-400 leading-none mt-0.5 italic">(หาร ${summary.commonActiveCount} คน)</div>` : ''}
+            </div>
+        </div>
+
+        <div class="invoice-divider"></div>
+
+        <div class="total-highlight">
+            <span>รวมทั้งสิ้น</span>
+            <span>฿${fmtNum(m.totalAmount)}</span>
+        </div>
+
+        ${pmHtml}
+
+        <div class="text-center space-y-1 mt-8">
+            <div class="text-[9px] text-slate-400 font-medium">หมายเหตุ: จดมิเตอร์ทุกวันที่ 25 ของเดือน</div>
+            <div class="text-[10px] text-slate-300 italic font-semibold">The9Electric&Water</div>
+        </div>
+        
+        <div class="flex gap-2 mt-8 no-print" data-html2canvas-ignore="true">
+            <button onclick="saveImage('${m.memberId}')" class="flex-1 bg-primary/10 text-primary py-3 rounded-2xl text-[10px] font-bold flex items-center justify-center gap-1"><span class="material-symbols-rounded text-sm">photo_camera</span> บันทึกภาพ</button>
+            <button onclick="printInvoice('${m.memberId}')" class="flex-1 bg-accent/10 text-accent py-3 rounded-2xl text-[10px] font-bold flex items-center justify-center gap-1"><span class="material-symbols-rounded text-sm">print</span> พิมพ์</button>
+            <button onclick="shareLine('${m.memberId}')" class="flex-1 bg-[#00b900]/10 text-[#00b900] py-3 rounded-2xl text-[10px] font-bold flex items-center justify-center gap-1"><span class="material-symbols-rounded text-sm">send</span> ส่ง LINE</button>
+        </div>
+      `;
+      container.appendChild(card);
+
+      // ===== QR แบบใหม่ (ใช้ API เป็นรูปจริง) =====
+      if (pm && ppId) {
+        try {
+          var payload = generatePromptPayPayload(ppId, m.totalAmount);
+
+          var qrUrl =
+            "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=" +
+            encodeURIComponent(payload);
+
+          var img = document.getElementById('qr-' + m.memberId);
+          if (img) {
+            img.src = qrUrl;
+          }
+
+        } catch (err) {
+          console.error('QR Generation Failed:', err);
+        }
+      }
+    });
+  }
+
+  function closeInvoiceModal() {
+    document.getElementById('invoiceModal').classList.add('hidden');
+    appData.recordedDrafts = {}; // Clear drafts after successful billing
+    localStorage.removeItem('ewms_draft');
+    renderMemberList();
+    updateProgressCount();
+    loadDashboard();
+    switchTab('dashboard');
+  }
+
+  // ============ OCR (Gemini) ============
+  function openOcrCamera() {
+    document.getElementById('ocrCaptureInput').click();
+  }
+
+  function resetOcrApp() {
+    var zone = document.getElementById('ocrZone');
+    zone.classList.remove('scanning');
+    var preview = document.getElementById('ocrPreview');
+    preview.src = '';
+    preview.style.opacity = '0.5';
+  }
+
+  function handleOcrFile(event) {
+    var file = event.target.files[0];
+    if (!file) return;
+
+    var reader = new FileReader();
+    reader.onload = function (e) {
+      var base64 = e.target.result;
+      document.getElementById('ocrPreview').src = base64;
+      document.getElementById('ocrPreview').style.opacity = '1';
+      document.getElementById('ocrZone').classList.add('scanning');
+
+      // Call Gemini API via Server
+      google.script.run
+        .withSuccessHandler(function (result) {
+          document.getElementById('ocrZone').classList.remove('scanning');
+          if (result && !isNaN(result)) {
+            document.getElementById('m-val-after').value = result;
+            showToast('✅ อ่านเลขมิเตอร์สำเร็จ: ' + result, 'success');
+          } else {
+            showToast('❌ อ่านเลขมิเตอร์ไม่สำเร็จ กรุณากรอกด้วยตนเอง', 'warning');
+          }
+        })
+        .withFailureHandler(function (err) {
+          document.getElementById('ocrZone').classList.remove('scanning');
+          showToast('⚠️ ระบบ AI ขัดข้อง: ' + err.message, 'danger');
+        })
+        .processOcrGemini(base64);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  // ============ EXPORT REPORT ============
+  function populateReportMonths(history) {
+    var sel = document.getElementById('reportMonthSelect');
+    if (!sel) return;
+    
+    // Sort history by month/year logic if needed
+    var options = history.map(h => `<option value="${h.month}">${h.month}</option>`).join('');
+    sel.innerHTML = '<option value="">-- เลือกเดือน --</option>' + options;
+  }
+
+  function handleExportReport() {
+    var month = document.getElementById('reportMonthSelect').value;
+    if (!month) {
+      showToast('กรุณาเลือกเดือนที่ต้องการออกรายงาน', 'warning');
+      return;
+    }
+    
+    showLoading('กำลังเตรียมข้อมูลรายงาน...');
+    google.script.run
+      .withSuccessHandler(function(res) {
+        hideLoading();
+        if (res.success) {
+          renderReportContent(res);
+          openReportActionModal(month);
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .getMonthlyReportData(localStorage.getItem('ewms_token'), month);
+  }
+
+  function renderReportContent(data) {
+    var container = document.getElementById('report-content');
+    
+    var rows = data.report.map((r, i) => `
+      <tr>
+        <td>${i+1}</td>
+        <td class="text-left font-bold">${escHtml(r.name)}</td>
+        <td>${fmtNum(r.water)}</td>
+        <td>${r.meterBefore}</td>
+        <td>${r.meterAfter}</td>
+        <td class="font-bold">${r.units}</td>
+        <td>${fmtNum(r.roomElec)}</td>
+        <td>${fmtNum(r.commonElec)}</td>
+        <td class="bg-slate-50 font-black">฿${fmtNum(r.total)}</td>
+      </tr>
+    `).join('');
+
+    var notesHtml = (data.notes && data.notes.length > 0) ? `
+      <div class="mt-6 p-4 bg-amber-50 rounded-lg border border-amber-100">
+        <div class="text-[11px] font-bold text-amber-800 uppercase mb-2">หมายเหตุการยกเว้น</div>
+        <div class="grid grid-cols-2 gap-x-4 gap-y-1">
+          ${data.notes.map(n => `<div class="text-[10px] text-amber-700 font-medium">• ${escHtml(n)}</div>`).join('')}
+        </div>
+      </div>
+    ` : '';
+
+    container.innerHTML = `
+      <div class="report-header">
+        <h1 class="text-2xl font-black text-slate-800">รายงานสรุปค่าน้ำ - ค่าไฟ คณะ 9</h1>
+        <p class="text-sm font-bold text-primary uppercase tracking-widest mt-1">ประจำรอบบิล : ${data.billingMonth}</p>
+        <div class="w-20 h-1 bg-primary mx-auto mt-4 rounded-full"></div>
+      </div>
+
+      <div class="report-summary-box mt-8">
+        <div class="flex-1 text-center">
+          <div class="text-[9px] font-bold text-slate-400 uppercase">ยอดรวมรายรับทั้งหมด</div>
+          <div class="text-lg font-black text-primary">฿${fmtNum(data.summary.totalRevenue)}</div>
+        </div>
+        <div class="w-px h-10 bg-slate-200 hidden sm:block"></div>
+        <div class="flex-1 text-center">
+          <div class="text-[9px] font-bold text-slate-400 uppercase">หน่วยไฟฟ้ารวม (ห้อง)</div>
+          <div class="text-lg font-black text-slate-700">${fmtNum(data.summary.totalUnits)} <span class="text-[10px] font-bold">หน่วย</span></div>
+        </div>
+        <div class="w-px h-10 bg-slate-200 hidden sm:block"></div>
+        <div class="flex-1 text-center">
+          <div class="text-[9px] font-bold text-slate-400 uppercase">ยอดบิลหลวง (น้ำ/ไฟ)</div>
+          <div class="text-lg font-black text-slate-700">฿${fmtNum(data.summary.authorityWater + data.summary.authorityElec)}</div>
+        </div>
+      </div>
+
+      <table class="report-table">
+        <thead>
+          <tr>
+            <th width="40">ที่</th>
+            <th>รายชื่อสมาชิก</th>
+            <th width="60">ค่าน้ำ</th>
+            <th width="60">ก่อน</th>
+            <th width="60">หลัง</th>
+            <th width="50">หน่วย</th>
+            <th width="70">ค่าไฟ</th>
+            <th width="70">ส่วนกลาง</th>
+            <th width="90">รวมสุทธิ</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows}
+          <tr class="font-black bg-slate-100">
+            <td colspan="2" class="text-right pr-4">รวมทั้งสิ้น</td>
+            <td>${fmtNum(data.summary.totalWaterAmount)}</td>
+            <td colspan="3" class="bg-white"></td>
+            <td>${fmtNum(data.summary.totalElecAmount)}</td>
+            <td>${fmtNum(data.summary.totalCommonAmount)}</td>
+            <td class="text-primary text-base">฿${fmtNum(data.summary.totalRevenue)}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      ${notesHtml}
+
+      <div class="mt-12 flex justify-between items-end px-4">
+        <div class="text-left">
+          <p class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">ข้อมูล ณ วันที่</p>
+          <p class="text-xs font-bold text-slate-600">${new Date().toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })} น.</p>
+        </div>
+        <div class="text-center space-y-4">
+          <div class="w-40 border-b-2 border-slate-200 pb-1 font-bold text-slate-700">${escHtml(data.summary.staffName)}</div>
+          <p class="text-[10px] text-slate-400 font-bold uppercase tracking-widest">ลงชื่อเจ้าหน้าที่ประจำเวร</p>
+        </div>
+      </div>
+    `;
+  }
+
+  function openReportActionModal(month) {
+    document.getElementById('report-action-month').textContent = month;
+    const modal = document.getElementById('reportActionModal');
+    modal.classList.remove('hidden');
+    // Force reflow for animation
+    void modal.offsetWidth;
+    modal.classList.add('active');
+  }
+
+  function closeReportActionModal() {
+    const modal = document.getElementById('reportActionModal');
+    modal.classList.remove('active');
+    setTimeout(() => modal.classList.add('hidden'), 400);
+  }
+
+  // ============ SETTINGS & MGMT ============
+  function renderSettingsMemberList() {
+    var container = document.getElementById('settings-members-list');
+    container.innerHTML = appData.members.map(m => `
+      <div class="flex items-center justify-between py-3">
+        <div class="flex items-center gap-3">
+          <div class="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-400">
+            <span class="material-symbols-rounded text-lg">person</span>
+          </div>
+          <div>
+            <div class="text-xs font-bold text-slate-700">${escHtml(m.name)}</div>
+            <div class="text-[9px] text-slate-400">${m.memberId} | มิเตอร์: ${m.meterNo || '-'}</div>
+          </div>
+        </div>
+        <div class="flex gap-1">
+            <button onclick="openMemberProfile('${m.memberId}')" class="p-2 text-primary hover:bg-primary/5 rounded-lg transition-colors">
+              <span class="material-symbols-rounded text-lg">history</span>
+            </button>
+            <button onclick="handleDeleteMember('${m.memberId}')" class="p-2 text-danger hover:bg-danger/5 rounded-lg transition-colors">
+              <span class="material-symbols-rounded text-lg">delete</span>
+            </button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function openAddMemberModal() {
+    document.getElementById('memberEditModal').classList.remove('hidden');
+    // Load next ID
+    google.script.run
+      .withSuccessHandler(function (res) {
+        if (res.success) {
+          document.getElementById('mem-id').value = res.memberId;
+          document.getElementById('mem-meter-no').value = res.meterNo;
+        }
+      })
+      .getNextMemberInfo(localStorage.getItem('ewms_token'));
+  }
+
+  function closeAddMemberModal() {
+    document.getElementById('memberEditModal').classList.add('hidden');
+    document.getElementById('mem-name').value = '';
+  }
+
+  function submitAddMember() {
+    var name = document.getElementById('mem-name').value;
+    if (!name) return showToast('กรุณากรอกชื่อสมาชิก', 'danger');
+
+    var m = {
+      memberId: document.getElementById('mem-id').value,
+      meterNo: document.getElementById('mem-meter-no').value,
+      name: name,
+      waterActive: document.getElementById('mem-water').checked,
+      electricActive: document.getElementById('mem-elec').checked,
+      commonActive: document.getElementById('mem-common').checked,
+      isExempt: document.getElementById('mem-exempt').checked,
+      token: localStorage.getItem('ewms_token')
+    };
+
+    showLoading('กำลังบันทึกข้อมูลสมาชิก...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        if (res.success) {
+          showToast('เพิ่มสมาชิกเรียบร้อย');
+          closeAddMemberModal();
+          loadMembers();
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .addMember(m);
+  }
+
+  async function handleDeleteMember(id) {
+    const ok = await confirmModal('คุณแน่ใจหรือไม่ว่าต้องการลบสมาชิกรายนี้?\n(ข้อมูลจะถูกเก็บเข้าคลังถาวรและไม่ถูกนำมาคิดเงินอีก)', 'ยืนยันการลบสมาชิก', 'danger');
+    if (!ok) return;
+
+    showLoading('กำลังลบข้อมูล...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        if (res.success) {
+          showToast('ลบสมาชิกเรียบร้อย');
+          loadMembers();
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .deleteMember(id, localStorage.getItem('ewms_token'));
+  }
+
+  function saveAppSettings() {
+    var rate = document.getElementById('settingRate').value;
+    var day = document.getElementById('settingNotifyDay').value;
+
+    showLoading('กำลังบันทึกตั้งค่า...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        showToast('✅ บันทึกตั้งค่าเรียบร้อย');
+        init(); // reload settings
+      })
+      .updateSettings({
+        ratePerUnit: rate,
+        notifyDay: day,
+        token: localStorage.getItem('ewms_token')
+      });
+  }
+
+  // ============ ROLLBACK ============
+  async function confirmRollbackLastBill() {
+    const ok = await confirmModal('⚠️ คำเตือน: คุณต้องการลบบิลรอบล่าสุดและคืนค่าเลขมิเตอร์เดิมใช่หรือไม่? การกระทำนี้ไม่สามารถย้อนกลับได้', 'ยืนยันการย้อนกลับบิล', 'danger', 'ยืนยันการลบ');
+    if (!ok) return;
+
+    showLoading('กำลังย้อนกลับรายการ...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        if (res.success) {
+          showToast('✅ ' + res.message, 'success');
+          loadDashboard(); // Refresh dash
+          loadMembers();   // Refresh meter readings
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .rollbackLastBill(localStorage.getItem('ewms_token'));
+  }
+
+  // ============ LAST BILL RECOVERY ============
+  function loadLastBill() {
+    showLoading('กำลังค้นหาบิลรอบล่าสุด...');
+    google.script.run
+      .withSuccessHandler(function (summary) {
+        hideLoading();
+        if (summary && summary.members && summary.members.length > 0) {
+          onCalcSuccess(summary); // Re-use render logic
+        } else {
+          showToast('ไม่พบข้อมูลบิลในระบบ', 'warning');
+        }
+      })
+      .getLastBillRecord(localStorage.getItem('ewms_token'));
+  }
+
+  // ============ STAFF MANAGEMENT (ADMIN) ============
+  function loadStaffList() {
+    google.script.run
+      .withSuccessHandler(function (staff) {
+        var container = document.getElementById('admin-staff-list');
+        container.innerHTML = staff.map(s => `
+        <div class="flex items-center justify-between py-3">
+          <div class="flex items-center gap-3">
+            <div class="w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center text-primary">
+              <span class="material-symbols-rounded text-lg">person_pin</span>
+            </div>
+            <div>
+              <div class="text-xs font-bold text-slate-700">${escHtml(s.name)} <span class="text-[9px] font-black text-primary ml-1">${s.role}</span></div>
+              <div class="text-[9px] text-slate-400">User: ${escHtml(s.username)}</div>
+            </div>
+          </div>
+          <div class="flex gap-1">
+              <button onclick="openStaffModal('${s.username}', '${s.name}', '${s.role}')" class="p-2 text-primary hover:bg-primary/5 rounded-lg transition-colors">
+                <span class="material-symbols-rounded text-lg">edit</span>
+              </button>
+              <button onclick="handleDeleteStaff('${s.username}')" class="p-2 text-danger hover:bg-danger/5 rounded-lg transition-colors">
+                <span class="material-symbols-rounded text-lg">person_remove</span>
+              </button>
+          </div>
+        </div>
+      `).join('');
+      })
+      .getStaffList(localStorage.getItem('ewms_token'));
+  }
+
+  var currentStaffEdit = null;
+
+  function openStaffModal(user, name, role) {
+    currentStaffEdit = user || null;
+    document.getElementById('staff-modal-title').textContent = user ? 'แก้ไขข้อมูลเจ้าหน้าที่' : 'เพิ่มเจ้าหน้าที่ใหม่';
+    document.getElementById('staff-username').value = user || '';
+    document.getElementById('staff-username').readOnly = !!user;
+    document.getElementById('staff-name').value = name || '';
+    document.getElementById('staff-role').value = role || 'STAFF';
+    document.getElementById('staff-pin').value = ''; // Always clear pin input
+
+    document.getElementById('staffEditModal').classList.remove('hidden');
+  }
+
+  function closeStaffModal() {
+    document.getElementById('staffEditModal').classList.add('hidden');
+  }
+
+  function submitStaffEdit() {
+    var user = document.getElementById('staff-username').value;
+    var name = document.getElementById('staff-name').value;
+    var pin = document.getElementById('staff-pin').value;
+    var role = document.getElementById('staff-role').value;
+
+    if (!user || !name) return showToast('กรุณากรอกข้อมูลให้ครบถ้วน', 'danger');
+    if (!currentStaffEdit && (!pin || pin.length < 6)) return showToast('กรุณาตั้งรหัสผ่าน 6 หลักขึ้นไป', 'danger');
+
+    showLoading('กำลังบันทึกข้อมูลเจ้าหน้าที่...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        if (res.success) {
+          showToast('บันทึกข้อมูลเจ้าหน้าที่เรียบร้อย');
+          closeStaffModal();
+          loadStaffList();
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .saveStaff(localStorage.getItem('ewms_token'), {
+        username: user,
+        name: name,
+        pin: pin,
+        role: role,
+        email: ''
+      });
+  }
+
+  async function handleDeleteStaff(username) {
+    const ok = await confirmModal(`คุณแน่ใจหรือไม่ว่าต้องการลบบัญชีเจ้าหน้าที่: ${username}?`, 'ลบเจ้าหน้าที่', 'danger');
+    if (!ok) return;
+
+    showLoading('กำลังลบบัญชีเจ้าหน้าที่...');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        hideLoading();
+        if (res.success) {
+          showToast('ลบเจ้าหน้าที่เรียบร้อย');
+          loadStaffList();
+        } else {
+          showToast('❌ ' + res.error, 'danger');
+        }
+      })
+      .removeStaff(localStorage.getItem('ewms_token'), username);
+  }
+
+  // ============ MEMBER PROFILE & HISTORY ============
+  function openMemberProfile(id) {
+    var m = appData.members.find(x => x.memberId === id);
+    if (!m) return;
+    
+    currentProfileId = id;
+    document.getElementById('prof-name').textContent = m.name;
+    document.getElementById('prof-id').textContent = `ID: ${m.memberId}`;
+    
+    // Clear old state
+    document.getElementById('prof-water-yearly').textContent = '...';
+    document.getElementById('prof-elec-yearly').textContent = '...';
+    document.getElementById('prof-common-yearly').textContent = '...';
+    document.getElementById('prof-history-list').innerHTML = '';
+    document.getElementById('prof-warning').classList.add('hidden');
+    
+    const modal = document.getElementById('profileModal');
+    modal.classList.remove('hidden');
+    
+    // Fetch History from Server
+    google.script.run
+      .withSuccessHandler(function(history) {
+        renderProfileModal(m, history);
+      })
+      .getMemberHistory(localStorage.getItem('ewms_token'), id);
+  }
+
+  function closeProfileModal() {
+    document.getElementById('profileModal').classList.add('hidden');
+    if (currentProfileChart) currentProfileChart.destroy();
+  }
+
+  function renderProfileModal(member, history) {
+    if (!history || history.length === 0) {
+      document.getElementById('prof-history-list').innerHTML = '<div class="text-center py-6 text-slate-400 italic text-xs">ยังไม่มีประวัติการใช้งานในระบบ</div>';
+      return;
+    }
+    
+    // 1. Calculate Yearly Stats (Filtering only current Thai year)
+    var currentYear = (new Date().getFullYear() + 543).toString();
+    var thisYearData = history.filter(h => h.month.includes(currentYear));
+    
+    var sums = thisYearData.reduce((acc, cur) => {
+      acc.water += cur.water;
+      acc.elec += cur.elec;
+      acc.common += cur.common;
+      return acc;
+    }, { water: 0, elec: 0, common: 0 });
+    
+    document.getElementById('prof-water-yearly').textContent = '฿' + fmtNum(sums.water);
+    document.getElementById('prof-elec-yearly').textContent = '฿' + fmtNum(sums.elec);
+    document.getElementById('prof-common-yearly').textContent = '฿' + fmtNum(sums.common);
+    
+    // 2. Monthly Averages (all history)
+    document.getElementById('prof-water-avg').textContent = '฿' + fmtNum(sums.water / (thisYearData.length || 1));
+    document.getElementById('prof-elec-avg').textContent = '฿' + fmtNum(sums.elec / (thisYearData.length || 1));
+    document.getElementById('prof-common-avg').textContent = '฿' + fmtNum(sums.common / (thisYearData.length || 1));
+    
+    // 3. Render Chart (last 12 months)
+    renderProfileChart(history.slice(-12));
+    
+    // 4. Render History List (last 5 months)
+    document.getElementById('prof-history-list').innerHTML = history.slice(-5).reverse().map(h => `
+      <div class="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100">
+        <div>
+          <div class="text-[11px] font-bold text-slate-700">${h.month}</div>
+          <div class="text-[9px] text-slate-400">มิเตอร์: ${h.meter} (${h.units} หน่วย)</div>
+        </div>
+        <div class="text-sm font-black text-slate-700">฿${fmtNum(h.total)}</div>
+      </div>
+    `).join('');
+  }
+
+  function renderProfileChart(history) {
+    var ctx = document.getElementById('profileChart').getContext('2d');
+    if (currentProfileChart) currentProfileChart.destroy();
+    
+    currentProfileChart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: history.map(h => shortenThaiMonth(h.month)),
+        datasets: [{
+          label: 'หน่วยไฟฟ้า',
+          data: history.map(h => h.units),
+          borderColor: '#ff9671',
+          backgroundColor: 'rgba(255, 150, 113, 0.1)',
+          fill: true,
+          tension: 0.4,
+          pointRadius: 4,
+          pointBackgroundColor: '#ff9671'
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          y: { beginAtZero: true, grid: { color: '#f1f5f9' } },
+          x: { grid: { display: false } }
+        }
+      }
+    });
+  }
+
+  // ============ HELPERS ============
+  function fmtNum(n) {
+    return (parseFloat(n) || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function showToast(msg, type = 'success') {
+    var toast = document.getElementById('toast');
+    toast.textContent = msg;
+    toast.style.backgroundColor = type === 'success' ? '#10b981' : (type === 'danger' ? '#ef4444' : '#f59e0b');
+    toast.style.transform = 'translateY(0)';
+    setTimeout(() => { toast.style.transform = 'translateY(-100px)'; }, 3000);
+  }
+
+  function showLoading(msg) {
+    document.getElementById('loadingText').textContent = msg;
+    document.getElementById('loadingOverlay').classList.remove('hidden');
+  }
+  function hideLoading() {
+    document.getElementById('loadingOverlay').classList.add('hidden');
+  }
+
+  // S-1: Custom confirmation using SPA modal
+  function confirmModal(message, title = 'ยืนยันการทำรายการ', type = 'primary', confirmText = 'ตกลง', cancelText = 'ยกเลิก') {
+    return new Promise((resolve) => {
+      const modal = document.getElementById('sys-modal');
+      const content = document.getElementById('sys-modal-content');
+      
+      document.getElementById('sys-modal-title').textContent = title;
+      document.getElementById('sys-modal-message').textContent = message;
+      
+      const btnConfirm = document.getElementById('sys-modal-confirm');
+      const btnCancel = document.getElementById('sys-modal-cancel');
+      
+      btnConfirm.textContent = confirmText;
+      btnCancel.textContent = cancelText;
+
+      // Set theme
+      modal.className = `fixed inset-0 z-[1000] bg-black/40 backdrop-blur-sm flex items-center justify-center p-6 modal-${type}`;
+      
+      const iconMap = { primary: 'info', danger: 'warning', warning: 'report_problem', success: 'check_circle' };
+      document.getElementById('sys-modal-icon').textContent = iconMap[type] || 'info';
+
+      modal.classList.remove('hidden');
+      setTimeout(() => modal.classList.add('active'), 10);
+
+      const close = (res) => {
+        modal.classList.remove('active');
+        setTimeout(() => modal.classList.add('hidden'), 300);
+        resolve(res);
+      };
+
+      btnConfirm.onclick = () => close(true);
+      btnCancel.onclick = () => close(false);
+    });
+  }
+
+  function alertModal(message, title = 'แจ้งเตือน', type = 'primary') {
+    return new Promise((resolve) => {
+      confirmModal(message, title, type, 'รับทราบ', '').then(resolve);
+      document.getElementById('sys-modal-cancel').classList.add('hidden');
+    });
+  }
+
+  // 💾 Draft System
+  function saveDraftToLocal() {
+    localStorage.setItem('ewms_draft', JSON.stringify(appData.recordedDrafts));
+  }
+  function loadDraftFromLocal() {
+    var saved = localStorage.getItem('ewms_draft');
+    if (saved) {
+      try {
+        appData.recordedDrafts = JSON.parse(saved);
+        updateProgressCount();
+      } catch (e) { }
+    }
+  }
+
+  // 📱 Share & Social Logic
+  function shareLine(memberId) {
+    var m = appData.members.find(x => x.memberId === memberId);
+    var draft = appData.recordedDrafts[memberId];
+    if (!m || !draft) return;
+
+    var text = `🔔 แจ้งยอดค่าน้ำ-ค่าไฟ คณะ 9\n` +
+      `ประจำเดือน: ${appData.currentBillingMonth}\n` +
+      `--------------------------\n` +
+      `👤 สมาชิก: ${m.name}\n` +
+      `🔹 รหัส: ${m.memberId}\n` +
+      `⚡ ไฟฟ้า: ${fmtNum(draft.units || 0)} หน่วย\n` +
+      `💰 ยอดรวมทั้งสิ้น: ฿${fmtNum(draft.total || 0)}\n` +
+      `--------------------------\n` +
+      `กรุณาตรวจสอบรายละเอียดในใบแจ้งหนี้\n` +
+      `ขอบคุณครับ 🙏`;
+
+    var url = "https://line.me/R/msg/text/?" + encodeURIComponent(text);
+    window.open(url, '_blank');
+  }
+
+  function printInvoice(memberId) {
+    const original = document.getElementById('invoice-' + memberId);
+    if (!original) return;
+
+    // Create a print area if it doesn't exist
+    let printArea = document.getElementById('print-area');
+    if (!printArea) {
+      printArea = document.createElement('div');
+      printArea.id = 'print-area';
+      document.body.appendChild(printArea);
+    }
+    
+    // Clear and clone content
+    printArea.innerHTML = '';
+    const clone = original.cloneNode(true);
+    printArea.appendChild(clone);
+
+    window.print();
+  }
+
+  function saveImage(memberId) {
+    const target = document.getElementById('invoice-' + memberId);
+    if (!target) return;
+    
+    showLoading('กำลังสร้างรูปภาพ...');
+    html2canvas(target, {
+      scale: 2,
+      useCORS: true,
+      logging: false,
+      backgroundColor: '#f5f8fb'
+    }).then(canvas => {
+      hideLoading();
+      const link = document.createElement('a');
+      link.download = `Invoice-${memberId}-${appData.currentBillingMonth}.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    });
+  }
+
+  function shareReportToLine() {
+    var month = document.getElementById('report-action-month').textContent;
+    var text = `📊 สรุปรายงานค่าน้ำ-ค่าไฟ คณะ 9\nประจำรอบบิล: ${month}\n\nออกรายงานเรียบร้อยแล้ว ท่านสามารถตรวจสอบรายละเอียดได้ที่สำนักงาน`;
+    window.open("https://line.me/R/msg/text/?" + encodeURIComponent(text), '_blank');
+  }
+
+  function printReport() {
+    const content = document.getElementById('report-content').innerHTML;
+    let printArea = document.getElementById('print-area');
+    if (!printArea) {
+      printArea = document.createElement('div');
+      printArea.id = 'print-area';
+      document.body.appendChild(printArea);
+    }
+    printArea.innerHTML = content;
+    window.print();
+  }
+
+  // ============ PROMPTPAY GENERATOR ============
+  // Logic inspired by promptpay-qr libraries
+  function generatePromptPayPayload(id, amount) {
+    id = id.replace(/[^0-9]/g, '');
+    const target = id.length >= 13 ? id : (id.length >= 10 ? '0066' + id.slice(-9) : id);
+    
+    function f(id, val) { return id + String(val.length).padStart(2, '0') + val; }
+    
+    let payload = f('00', '01') + f('01', '11');
+    let merchant = f('00', 'A000000677010111');
+    if (target.length >= 13) merchant += f('03', target);
+    else merchant += f('01', target);
+    
+    payload += f('29', merchant);
+    payload += f('53', '764');
+    if (amount) {
+      const amtStr = parseFloat(amount).toFixed(2);
+      payload += f('54', amtStr);
+    }
+    payload += f('58', 'TH');
+    payload += '6304';
+    
+    // CRC16 Checksum (Simplified implementation)
+    function crc16(data) {
+      let crc = 0xFFFF;
+      for (let i = 0; i < data.length; i++) {
+        let x = ((crc >> 8) ^ data.charCodeAt(i)) & 0xFF;
+        x ^= x >> 4;
+        crc = ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & 0xFFFF;
+      }
+      return crc.toString(16).toUpperCase().padStart(4, '0');
+    }
+    
+    return payload + crc16(payload);
+  }
+
+</script>
